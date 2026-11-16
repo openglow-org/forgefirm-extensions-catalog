@@ -5,19 +5,19 @@
 # The catalog's check (tools/check.py), with the extension host of every
 # supported firmware release (hosts), on each pull request and push. Beside the
 # check, the firmware job compares the catalog with what forgefirm's default
-# branch expects of it: the extension key, and the address of the index. On a
-# push to main, once both have passed, the publish job signs the index with the
-# OpenGlow extension key and publishes it (tools/publish.py). The key is the
-# secret FORGEFIRM_EXT_KEY of the extension-signing environment, whose
-# deployment branches are main alone: no pull request and no other branch
-# receives it.
+# branch (its next branch, in a run on next) expects of it: the extension key,
+# and the address of the index. On a push to main, once both have passed, the
+# publish job signs the index with the OpenGlow extension key and publishes it
+# (tools/publish.py). The key is the secret FORGEFIRM_EXT_KEY of the
+# extension-signing environment, whose deployment branches are main alone: no
+# pull request and no other branch receives it.
 
 name: check
 
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, next]
 
 permissions:
   contents: read
@@ -64,12 +64,13 @@ jobs:
 
   firmware:
     # What the firmware expects of this catalog, on forgefirm's default
-    # branch: the extension key the image installs is keys/forgefirm-ext.pub,
-    # and the address the pinned forgectrl fetches is this catalog's
-    # latest-release download of the file tools/publish.py uploads. The same
-    # two comparisons as forgefirm's forgetest-ci, run here so a change on
-    # this side is caught where it is made. The address is read, never
-    # requested: every request of it is counted as a download.
+    # branch (its next branch, in a run on next): the extension key the image
+    # installs is keys/forgefirm-ext.pub, and the address the pinned forgectrl
+    # fetches is this catalog's latest-release download of the file
+    # tools/publish.py uploads. The same two comparisons as forgefirm's
+    # forgetest-ci, run here so a change on this side is caught where it is
+    # made. The address is read, never requested: every request of it is
+    # counted as a download.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -77,11 +78,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: catalog
-      - name: Checkout forgefirm (master)
+      - name: Checkout forgefirm (master, and next in a run on next)
         uses: actions/checkout@v4
         with:
           repository: openglow-org/forgefirm
-          ref: master
+          ref: ${{ (github.ref_name == 'next' || github.base_ref == 'next') && 'next' || 'master' }}
           path: forgefirm
       - name: forgectrl's pin
         id: pin
