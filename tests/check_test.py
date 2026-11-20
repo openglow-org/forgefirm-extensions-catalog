@@ -9,9 +9,11 @@ extension key; real archives packed and signed with ffx; and the built
 extension host. Each case changes the catalog as a pull request would and
 runs the check against the commit before it:
 
-- a new package's first version, its record as `ffx index record` wrote it: passes;
+- a new package's first version, its record as `ffx index record` wrote it: passes; a second host that reads
+  other capabilities or another name out of its archive, or reads it as signed by no key it trusts: fails;
 - the same with the record altered, with a range wider than the manifest's, with a record signed by
   another key: fails;
+- a record of an archive that a zip tool reads otherwise than the machine: fails;
 - a changed record: a narrower range passes, a wider one and any other change fail;
 - a changed or removed key.pub fails;
 - a version withdrawn, and a package withdrawn whole: pass, and a withdrawal still listing a version fails;
@@ -21,9 +23,11 @@ runs the check against the commit before it:
 
     FORGEEXT=build/forgeext FFX=../forgeext/tools/ffx FWUP=fwup python3 tests/check_test.py
 """
+import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -44,6 +48,30 @@ def check(cond, what):
 
 def run(*args, cwd=None, env=None):
     return subprocess.run(list(args), cwd=cwd, capture_output=True, text=True, env=env)
+
+
+def two_views(first, second):
+    """first's entries and central directory as they are, then second's payload entry and a central directory
+    that names first's metadata and second's payload: a streaming reader stops at first's directory, and a zip
+    tool, which reads the last one, sees second's payload."""
+    def central(z):
+        cd_size, cd_off = struct.unpack("<II", z[-10:-2])
+        out, p = [], cd_off
+        while p < cd_off + cd_size:
+            nlen, xlen, klen = struct.unpack("<HHH", z[p + 28:p + 34])
+            out.append((z[p + 46:p + 46 + nlen].decode(), z[p:p + 46 + nlen + xlen + klen]))
+            p += 46 + nlen + xlen + klen
+        return cd_off, out
+
+    _, cd1 = central(first)
+    off2, cd2 = central(second)
+    tail = second[struct.unpack("<I", cd2[-1][1][42:46])[0]:off2]    # second's payload entry and its descriptor
+    at = len(first)
+    entries = [e[1] for e in cd1 if e[0] != "data/payload.tar.gz"]
+    entries.append(cd2[-1][1][:42] + struct.pack("<I", at) + cd2[-1][1][46:])
+    cd = b"".join(entries)
+    return first + tail + cd + b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, len(entries), len(entries), len(cd),
+                                                           at + len(tail), 0)
 
 
 def main():
@@ -67,7 +95,7 @@ def main():
         os.makedirs(archives)
 
         def package(id_, version, key, core=None, caps=("machine.read",)):
-            d = os.path.join(top, "src-%s-%s-%s" % (id_, version, key))
+            d = os.path.join(top, "src-%s-%s-%s-%d" % (id_, version, key, len(caps)))
             m = {"manifest": 1, "id": id_, "name": id_.split(".")[-1], "version": version, "author": "Test",
                  "license": "MIT", "api": "0.1", "runtime": "shell", "service": {"exec": "bin/run.sh"},
                  "capabilities": list(caps)}
@@ -79,7 +107,7 @@ def main():
             with open(os.path.join(d, "bin", "run.sh"), "w") as f:
                 f.write("#!/bin/sh\nexec sleep 3600\n")
             os.chmod(os.path.join(d, "bin", "run.sh"), 0o755)
-            out = os.path.join(top, "%s-%s-%s.ffx" % (id_, version, key))
+            out = os.path.join(top, "%s-%s-%s-%d.ffx" % (id_, version, key, len(caps)))
             p = run(sys.executable, "-B", FFX, "pack", d, "--key", os.path.join(top, key + ".priv"), "--out", out, env=env)
             assert p.returncode == 0, p.stdout + p.stderr
             return out
@@ -98,10 +126,11 @@ def main():
             shutil.copyfile(ffx_file, os.path.join(archives, rec["sha256"] + ".ffx"))
             return out
 
-        def checked(*more, host=FORGEEXT):
+        def checked(*more, host=FORGEEXT, hosts=None):
             base = g("rev-parse", "HEAD").stdout.strip()
+            each = [a for h in (hosts or [host]) for a in ("--host", h)]
             p = run(sys.executable, "-B", os.path.join(cat, "tools", "check.py"), "--base", base, "--ffx", FFX,
-                    "--host", host, "--archives", archives, "--fwup", FWUP, *more, cwd=cat, env=env)
+                    *each, "--archives", archives, "--fwup", FWUP, *more, cwd=cat, env=env)
             return p.returncode, p.stdout + p.stderr
 
         def commit(what):
@@ -124,6 +153,22 @@ def main():
         rc, said = checked()
         check(rc == 0 and "the record of its archive" in said and "kept by" in said, "a new package's first version passes: %s"
               % said.strip().splitlines()[-1])
+        # Every host is asked, and each must read the record's package signed with the record's key: a second host
+        # that reads other capabilities or another name out of the archive, or reads it as signed by no key it
+        # trusts, fails it.
+        for i, (what, change) in enumerate((("reads other capabilities", 'r["package"]["capabilities"].append("camera.lid")'),
+                                            ("reads another name", 'r["package"]["name"] = "Another"'),
+                                            ("reads it as signed by no key it trusts", 'r["tier"] = "unverified"'))):
+            other = os.path.join(top, "other-host-%d" % i)
+            with open(other, "w") as f:
+                f.write("#!%s\nimport json, subprocess, sys\np = subprocess.run([%r] + sys.argv[1:], capture_output=True, "
+                        "text=True)\nif \"inspect\" in sys.argv and p.stdout.strip():\n    r = json.loads(p.stdout)\n"
+                        "    %s\n    p.stdout = json.dumps(r)\nsys.stdout.write(p.stdout)\nsys.stderr.write(p.stderr)\n"
+                        "sys.exit(p.returncode)\n" % (sys.executable, FORGEEXT, change))
+            os.chmod(other, 0o755)
+            rc, said = checked(hosts=[FORGEEXT, other])
+            check(rc == 1 and any("FAIL" in ln and other in ln for ln in said.splitlines()),
+                  "a second host that %s fails it: %s" % (what, [ln for ln in said.splitlines() if "FAIL" in ln][:1]))
         rec = json.load(open(r1))
         for what, bad, words in (("an altered record", dict(rec, capabilities=["machine.read", "events"]), "not the record"),
                                  ("a wider range", dict(rec, core={"min": "0.0.6"}), "wider than its manifest"),
@@ -192,6 +237,28 @@ def main():
         rc, said = checked()
         check(rc == 0 and "org.openglow.probe/1.0.0.json: the record of its archive" in said,
               "OpenGlow's own package passes against the extension key")
+
+        # An archive that reads two ways: the machine streams one package, and a zip tool reads another, whose
+        # record is the one a reader of the central directory writes. Every host reads the first, so it fails.
+        B = "io.example.beta"
+        streamed = package(B, "1.0.0", "author")
+        zipped = package(B, "1.0.0", "author", caps=("machine.read", "camera.lid"))
+        both = os.path.join(top, "two-view.ffx")
+        with open(both, "wb") as f:
+            f.write(two_views(open(streamed, "rb").read(), open(zipped, "rb").read()))
+        p = run(sys.executable, "-B", FFX, "index", "record", zipped, "--url", "https://example.org/beta.ffx", "--key",
+                os.path.join(top, "author.pub"), env=env)
+        data = open(both, "rb").read()
+        brec = dict(json.loads(p.stdout), sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+        bdir = os.path.join(cat, "packages", B)
+        os.makedirs(bdir)
+        put(os.path.join(bdir, "1.0.0.json"), brec)
+        shutil.copyfile(os.path.join(top, "author.pub"), os.path.join(bdir, "key.pub"))
+        shutil.copyfile(both, os.path.join(archives, brec["sha256"] + ".ffx"))
+        rc, said = checked()
+        check(rc == 1 and any("FAIL" in ln and B in ln for ln in said.splitlines()),
+              "a record of an archive that reads two ways fails: %s" % [ln for ln in said.splitlines() if "FAIL" in ln][:1])
+        shutil.rmtree(bdir)
 
         # --no-fetch with no archive at hand, and a host that does not keep the index.
         rec_o = json.load(open(os.path.join(cat, "packages", "org.openglow.probe", "1.0.0.json")))

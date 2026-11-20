@@ -13,7 +13,8 @@ Against the base revision (the branch a pull request asks to change):
 - the keys: a package's key.pub never changes and is never removed;
 - each new record: its archive, fetched once from its address and kept in --archives by its SHA-256, gives the
   same record under `ffx index record` (verified against the package's key, and judged as `ffx lint` judges it),
-  except for a core range the record narrows;
+  except for a core range the record narrows; and every --host reads the same package out of it as it reads an
+  upload (`forgeext inspect`), signed with the record's key;
 - each changed record: only its core range changes, and only to a narrower one;
 - the index built from the tree, signed with a throwaway key, kept by every --host (the extension host of each
   firmware release still supported).
@@ -37,6 +38,7 @@ import urllib.request
 ROOT = OFFICIAL_KEY = None
 OFFICIAL_NS = ("org.openglow.", "org.forgefirm.")
 ARCHIVE_MAX = 32 << 20
+HOST_FIELDS = ("id", "version", "name", "author", "description", "license")   # and the capabilities
 failures = []
 
 
@@ -133,12 +135,40 @@ def archive(rec, archives, fetch):
         return None, "the archive at %s: %s" % (url, e)
 
 
-def check_new(ffx_path, ffx, path, archives, fetch, env):
+def index_key_flag(host):
+    """The option a host takes the key that signs an index under: --index-key on a host that verifies the index
+    with a key of its own, --official-key on one (a release before it) that verifies it with the extension key."""
+    p = subprocess.run([host], capture_output=True, text=True)
+    return "--index-key" if "--index-key" in p.stdout + p.stderr else "--official-key"
+
+
+def host_reading(host, archive, signer, fwup, work):
+    """What a host reads out of an archive, as it reads it at an upload (inspect), with the record's key as the
+    one it trusts: its "package", or None and the host's words."""
+    root = tempfile.mkdtemp(prefix="inspect-", dir=work)
+    key = ["--official-key", signer[1]] if signer[0] == "--official-key" else []
+    if not key:
+        os.makedirs(os.path.join(root, "keys"))
+        shutil.copyfile(signer[1], os.path.join(root, "keys", "author.pub"))
+    q = subprocess.run([host, "--root", root, "--fwup", fwup, "--no-reserve"] + key + ["inspect", archive],
+                       capture_output=True, text=True)
+    try:
+        r = json.loads(q.stdout)
+    except ValueError:
+        r = {"ok": False, "error": (q.stdout + q.stderr).strip()[:300]}
+    if r.get("ok") is not True:
+        return None, r.get("error")
+    if r.get("tier") not in ("community", "official"):
+        return None, "it reads the archive as signed by %s" % (r.get("tier") or "nobody it trusts")
+    return r.get("package") or {}, None
+
+
+def check_new(ffx_path, ffx, path, archives, fetch, env, hosts, work):
     rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
     rec = json.load(open(path, encoding="utf-8"))
     pid = os.path.basename(os.path.dirname(path))
-    got, why = archive(rec, archives, fetch)
-    if not got:
+    got_archive, why = archive(rec, archives, fetch)
+    if not got_archive:
         if fetch:
             fail("%s: %s" % (rel, why))
         else:
@@ -146,7 +176,7 @@ def check_new(ffx_path, ffx, path, archives, fetch, env):
         return
     signer = ["--official-key", OFFICIAL_KEY] if pid.startswith(OFFICIAL_NS) else \
         ["--key", os.path.join(os.path.dirname(path), "key.pub")]
-    p = subprocess.run([sys.executable, "-B", ffx_path, "index", "record", got, "--url", rec.get("url", "")] + signer,
+    p = subprocess.run([sys.executable, "-B", ffx_path, "index", "record", got_archive, "--url", rec.get("url", "")] + signer,
                        capture_output=True, text=True, env=env)
     if p.returncode != 0:
         fail("%s: %s" % (rel, (p.stderr or p.stdout).strip()))
@@ -160,7 +190,21 @@ def check_new(ffx_path, ffx, path, archives, fetch, env):
     elif not within(ffx, rec.get("core"), mine.get("core")):
         fail("%s: its core range %s is wider than its manifest's %s" % (rel, rec.get("core"), mine.get("core")))
     else:
-        ok("%s: the record of its archive, signed with its key" % rel)
+        # And the package every supported machine installs from that archive is the one recorded: each host
+        # reads it as it reads an upload, and must read the record's package, signed with the record's key.
+        for host in hosts:
+            got, why = host_reading(host, got_archive, signer, env["FWUP"], work)
+            if got is None:
+                fail("%s: %s does not read its archive: %s" % (rel, host, why))
+                return
+            seen = {k: got.get(k) or "" for k in HOST_FIELDS}
+            want = {k: rec.get(k) or "" for k in HOST_FIELDS}
+            seen["capabilities"], want["capabilities"] = list(got.get("capabilities") or []), list(rec.get("capabilities") or [])
+            if seen != want:
+                fail("%s is not the package %s reads out of its archive: %s differ" % (rel, host, ", ".join(sorted(
+                    k for k in want if seen[k] != want[k]))))
+                return
+        ok("%s: the record of its archive, signed with its key, as every host reads it" % rel)
 
 
 def check_changed(ffx, base, path):
@@ -210,7 +254,7 @@ def main(argv=None):
             if name in ("key.pub", "withdrawn.json") or not name.endswith(".json") or status == "D":
                 continue
             if status == "A":
-                check_new(a.ffx, ffx, full, a.archives, not a.no_fetch, env)
+                check_new(a.ffx, ffx, full, a.archives, not a.no_fetch, env, a.host, work)
             elif status == "M":
                 check_changed(ffx, a.base, full)
 
@@ -229,7 +273,7 @@ def main(argv=None):
             for n, host in enumerate(a.host):
                 root = os.path.join(work, "root-%d" % n)
                 os.makedirs(root)
-                q = subprocess.run([host, "--root", root, "--fwup", a.fwup, "--official-key", key + ".pub",
+                q = subprocess.run([host, "--root", root, "--fwup", a.fwup, index_key_flag(host), key + ".pub",
                                     "--no-reserve", "index-verify", idx], capture_output=True, text=True)
                 try:
                     r = json.loads(q.stdout)

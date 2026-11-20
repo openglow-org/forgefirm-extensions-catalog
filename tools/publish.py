@@ -2,24 +2,30 @@
 # Copyright 2026 514 LLC d/b/a OpenGlow
 # Written by Scott Wiederhold
 # SPDX-License-Identifier: MIT
-"""The catalog's publish step. The workflow runs it on main, after the check, with the OpenGlow extension key
-from the signing environment's secret; it runs on no pull request.
+"""The catalog's publish step. The workflow runs it on main, after the check, with the OpenGlow index key from the
+signing environment's secret; it runs on no pull request. The index key signs the index and nothing else: the
+extension key, which signs OpenGlow's own packages, never signs an index.
 
     tools/publish.py --ffx FORGEEXT/tools/ffx --host FORGEEXT_BIN [--host ...] --key KEY.priv
                      [--repo OWNER/NAME] [--today YYYY-MM-DD] [--dry-run] [--fwup FWUP]
 
-1. Builds the index of the tree. When its index.json is the latest release's - by the SHA-256 that release's notes
-   carry, read through the releases API, which counts no download - it publishes nothing.
+1. Builds the index of the tree. When its index.json is the latest release's and keys/forgefirm-index.pub is the key
+   that signed it - by the SHA-256 and the key id that release's notes carry, read through the releases API, which
+   counts no download - it publishes nothing. A latest release signed by another key, or whose notes name no key,
+   is replaced even when its index.json is the same: a machine trusts the index under keys/forgefirm-index.pub only.
 2. Otherwise it takes the next version, YYYY.MMDD.N of the day in UTC, which must be above the latest release's: a
    machine refuses an index older than the one it keeps.
-3. Signs the index with KEY, and has every host keep it under keys/forgefirm-ext.pub, which proves KEY is the key
-   every machine trusts.
+3. Signs the index with KEY, and has every host keep it under keys/forgefirm-index.pub (--index-key), which proves
+   KEY is the index key every machine trusts. A host that takes no index key cannot keep it, and refuses.
 4. Publishes it as the index-1.ffi asset of release vVERSION, marked latest (gh, with the workflow's token).
 
 Exits 0 when it published or had nothing to publish, 1 when it refused.
 """
 import argparse
+import base64
+import binascii
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -29,6 +35,16 @@ import sys
 import tempfile
 
 SHA_NOTE = re.compile(r"index\.json sha256: ([0-9a-f]{64})")
+KEY_NOTE = re.compile(r"index key id: ([0-9a-f]{64})")
+
+
+def key_id(pub):
+    """A public key's id as forgeext gives it (src/pkg.c pkg_key_id): the BLAKE2b-256 of its 32 bytes, in hex."""
+    with open(pub, encoding="ascii") as f:
+        raw = base64.b64decode("".join(f.read().split()), validate=True)
+    if len(raw) != 32:
+        raise ValueError("not an Ed25519 public key")
+    return hashlib.blake2b(raw, digest_size=32).hexdigest()
 
 
 def gh(*args):
@@ -58,7 +74,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="publish the catalog's signed index")
     ap.add_argument("--ffx", required=True)
     ap.add_argument("--host", action="append", default=[])
-    ap.add_argument("--key", required=True, help="the OpenGlow extension key's private half, as fwup -g writes it")
+    ap.add_argument("--key", required=True, help="the OpenGlow index key's private half, as fwup -g writes it")
     ap.add_argument("--repo", default="openglow-org/forgefirm-extensions-catalog")
     ap.add_argument("--today", help="YYYY-MM-DD, for a test; the day in UTC otherwise")
     ap.add_argument("--dry-run", action="store_true", help="everything but the release")
@@ -72,7 +88,13 @@ def main(argv=None):
     if top.returncode != 0:
         return refuse("run it inside the catalog's git tree")
     root = top.stdout.strip()
-    official = os.path.join(root, "keys", "forgefirm-ext.pub")
+    index_pub = os.path.join(root, "keys", "forgefirm-index.pub")
+    if not os.path.isfile(index_pub):
+        return refuse("the catalog carries no keys/forgefirm-index.pub, the index key every machine trusts")
+    try:
+        kid = key_id(index_pub)
+    except (OSError, ValueError, binascii.Error):
+        return refuse("keys/forgefirm-index.pub is not a public key as fwup -g writes it")
     env = dict(os.environ, FWUP=a.fwup)
     work = tempfile.mkdtemp(prefix="catalog-publish-")
     try:
@@ -91,11 +113,13 @@ def main(argv=None):
             return refuse("the releases API: %s" % p.stderr.strip())
         tags = p.stdout.split()
 
-        # Nothing new: the index.json the latest release carries.
+        # Nothing new: the index.json the latest release carries, signed with the index key.
         sha = build(a.ffx, root, "0.0.1", os.path.join(work, "probe.ffi"), env)
-        m = SHA_NOTE.search((latest or {}).get("body") or "")
-        if latest and m and m.group(1) == sha:
-            print("unchanged: %s already carries index.json %s; nothing published" % (latest.get("tag_name"), sha))
+        body = (latest or {}).get("body") or ""
+        m, k = SHA_NOTE.search(body), KEY_NOTE.search(body)
+        if latest and m and m.group(1) == sha and k and k.group(1) == kid:
+            print("unchanged: %s already carries index.json %s, signed with the index key %s; nothing published"
+                  % (latest.get("tag_name"), sha, kid))
             return 0
 
         # The next version of the day, above the latest release's.
@@ -121,7 +145,11 @@ def main(argv=None):
         # Kept by every supported host under the key every machine trusts.
         for i, host in enumerate(a.host):
             hroot = os.path.join(work, "root-%d" % i)
-            q = subprocess.run([host, "--root", hroot, "--fwup", a.fwup, "--official-key", official, "--no-reserve",
+            usage = subprocess.run([host], capture_output=True, text=True)
+            if "--index-key" not in usage.stdout + usage.stderr:
+                return refuse("%s takes no index key (--index-key): it verifies an index with the extension key, and "
+                              "cannot keep one signed with the index key" % host)
+            q = subprocess.run([host, "--root", hroot, "--fwup", a.fwup, "--index-key", index_pub, "--no-reserve",
                                 "index-verify", idx], capture_output=True, text=True)
             try:
                 r = json.loads(q.stdout)
@@ -132,7 +160,7 @@ def main(argv=None):
             print("kept by %s" % host)
 
         rev = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-        notes = "The signed index of the catalog at %s.\n\nindex.json sha256: %s\n" % (rev[:12], sha)
+        notes = "The signed index of the catalog at %s.\n\nindex.json sha256: %s\nindex key id: %s\n" % (rev[:12], sha, kid)
         print("index-1.ffi, version %s, index.json sha256 %s" % (version, sha))
         if a.dry_run:
             print("dry run: not published")

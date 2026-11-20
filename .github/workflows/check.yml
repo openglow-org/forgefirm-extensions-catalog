@@ -6,11 +6,13 @@
 # supported firmware release (hosts), on each pull request and push. Beside the
 # check, the firmware job compares the catalog with what forgefirm's default
 # branch (its next branch, in a run on next) expects of it: the extension key,
-# and the address of the index. On a push to main, once both have passed, the
-# publish job signs the index with the OpenGlow extension key and publishes it
-# (tools/publish.py). The key is the secret FORGEFIRM_EXT_KEY of the
-# extension-signing environment, whose deployment branches are main alone: no
-# pull request and no other branch receives it.
+# the index key, and the address of the index. On a push to main, once both
+# have passed, the publish job signs the index with the OpenGlow index key and
+# publishes it (tools/publish.py). The key is the secret FORGEFIRM_INDEX_KEY of
+# the index-signing environment, whose deployment branches are main alone: no
+# pull request and no other branch receives it. The index key signs the index
+# alone; the extension key, which signs OpenGlow's own packages in their own
+# repositories, is not in this repository at all.
 
 name: check
 
@@ -26,7 +28,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0, pinned by commit
         with:
           fetch-depth: 0
       - name: Dependencies
@@ -36,6 +38,8 @@ jobs:
       - name: fwup 1.16.0 (the version the image carries)
         run: |
           curl -fsSL -o /tmp/fwup.deb https://github.com/fwup-home/fwup/releases/download/v1.16.0/fwup_1.16.0_amd64.deb
+          # The package as it was when this checksum was taken, or nothing: a release asset can be replaced.
+          echo "6751e26cc2089cdf3dbefabd9cd2e6d703977bf0c3360c584e05caeab019879b  /tmp/fwup.deb" | sha256sum -c -
           sudo dpkg -i /tmp/fwup.deb
       - name: The extension host of every supported firmware release
         run: sh tools/hosts.sh "$RUNNER_TEMP/hosts"
@@ -65,7 +69,8 @@ jobs:
   firmware:
     # What the firmware expects of this catalog, on forgefirm's default
     # branch (its next branch, in a run on next): the extension key the image
-    # installs is keys/forgefirm-ext.pub, and the address the pinned forgectrl
+    # installs is keys/forgefirm-ext.pub, its index key is
+    # keys/forgefirm-index.pub (a different key), and the address the pinned forgectrl
     # fetches is this catalog's latest-release download of the file
     # tools/publish.py uploads. The same two comparisons as forgefirm's
     # forgetest-ci, run here so a change on this side is caught where it is
@@ -75,11 +80,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0, pinned by commit
         with:
           path: catalog
       - name: Checkout forgefirm (master, and next in a run on next)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0, pinned by commit
         with:
           repository: openglow-org/forgefirm
           ref: ${{ (github.ref_name == 'next' || github.base_ref == 'next') && 'next' || 'master' }}
@@ -92,7 +97,7 @@ jobs:
           echo "forgectrl $rev"
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
       - name: Checkout forgectrl at its pin
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0, pinned by commit
         with:
           repository: openglow-org/forgectrl
           ref: ${{ steps.pin.outputs.rev }}
@@ -106,6 +111,21 @@ jobs:
             test -f "$f" || { echo "missing: $f"; exit 1; }
           done
           cmp -s "$published" "$image" || { echo "$image is not $published"; exit 1; }
+      - name: The image's index key is this catalog's published index key
+        run: |
+          # Neither side carries one until the index key ships; from then on both carry the same file.
+          published=catalog/keys/forgefirm-index.pub
+          image=forgefirm/meta-forgefirm/recipes-forgefirm/forgefirm-keys/files/ext/forgefirm-index.pub
+          if [ ! -e "$published" ] && [ ! -e "$image" ]; then
+            echo "no index key on either side yet"
+            exit 0
+          fi
+          for f in "$published" "$image"; do
+            test -f "$f" || { echo "missing: $f"; exit 1; }
+          done
+          cmp -s "$published" "$image" || { echo "$image is not $published"; exit 1; }
+          cmp -s "$published" catalog/keys/forgefirm-ext.pub && { echo "the index key is the extension key"; exit 1; }
+          exit 0
       - name: The address in the pinned forgectrl is the file this catalog publishes (read, never requested)
         run: |
           python3 - <<'EOF'
@@ -154,14 +174,14 @@ jobs:
     needs: [check, firmware]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: extension-signing
+    environment: index-signing
     permissions:
       contents: write
     concurrency:
       group: publish
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0, pinned by commit
       - name: Dependencies
         run: |
           sudo apt-get update -qq
@@ -169,17 +189,19 @@ jobs:
       - name: fwup 1.16.0 (the version the image carries)
         run: |
           curl -fsSL -o /tmp/fwup.deb https://github.com/fwup-home/fwup/releases/download/v1.16.0/fwup_1.16.0_amd64.deb
+          # The package as it was when this checksum was taken, or nothing: fwup is what signs the index.
+          echo "6751e26cc2089cdf3dbefabd9cd2e6d703977bf0c3360c584e05caeab019879b  /tmp/fwup.deb" | sha256sum -c -
           sudo dpkg -i /tmp/fwup.deb
-      - name: The extension host of every supported firmware release
+      - name: The extension host of every supported firmware release (each a commit hosts names)
         run: sh tools/hosts.sh "$RUNNER_TEMP/hosts"
       - name: Sign and publish the index, when it changed
         env:
-          EXT_KEY: ${{ secrets.FORGEFIRM_EXT_KEY }}
+          INDEX_KEY: ${{ secrets.FORGEFIRM_INDEX_KEY }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          [ -n "$EXT_KEY" ] || { echo "the extension-signing environment holds no FORGEFIRM_EXT_KEY"; exit 1; }
+          [ -n "$INDEX_KEY" ] || { echo "the index-signing environment holds no FORGEFIRM_INDEX_KEY"; exit 1; }
           umask 077
-          key="$RUNNER_TEMP/forgefirm-ext.priv"
+          key="$RUNNER_TEMP/forgefirm-index.priv"
           trap 'rm -f "$key"' EXIT
-          printf '%s\n' "$EXT_KEY" > "$key"
+          printf '%s\n' "$INDEX_KEY" > "$key"
           python3 tools/publish.py --ffx "$(cat "$RUNNER_TEMP/hosts/ffx")" $(cat "$RUNNER_TEMP/hosts/hostargs") --key "$key"

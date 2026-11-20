@@ -21,8 +21,12 @@ git clone --quiet "$REPO" "$OUT/forgeext"
 n=0
 : > "$OUT/hostargs"
 for rev in $(sed 's/#.*//' "$HOSTS"); do
-    # A branch is the clone's remote one; a commit or a tag is itself.
-    git -C "$OUT/forgeext" rev-parse --verify --quiet "$rev^{commit}" > /dev/null || rev="origin/$rev"
+    # A commit, named in full: a branch or a tag can move, and the first revision's tools/ffx builds the index
+    # the publish job signs.
+    case "$rev" in
+        *[!0-9a-f]*) echo "hosts names $rev, which is not a full commit ID" >&2; exit 1 ;;
+    esac
+    [ ${#rev} -eq 40 ] || { echo "hosts names $rev, which is not a full commit ID" >&2; exit 1; }
     d="$OUT/host-$n"
     git -C "$OUT/forgeext" worktree add --quiet --detach "$d" "$rev"
     cmake -S "$d" -B "$d/build" -DCMAKE_BUILD_TYPE=Release > /dev/null
