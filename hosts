@@ -7,4 +7,4 @@
 # release carries it, and a host that takes no index key (--index-key)
 # leaves when the catalog's index is signed with the index key, since it
 # cannot keep that index.
-12bd0faf870100f4fadeb7d8e1934af546c56563
+bf2deff4a2843e57860cfd214a0105e3efa5bede
